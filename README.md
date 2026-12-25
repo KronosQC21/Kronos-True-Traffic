@@ -2,7 +2,8 @@
 **by KronosQC.** A [Kerosene](https://github.com/ACDevkit/Kerosene) addon for [ViceHook](https://github.com/0x000NULL/vicehook) that makes GTA VI's traffic behave. Story mode only.
 
 ## Features
-- **Flash to Pass:** flash your headlights (**B** or D-pad down) and cars ahead in your lane move right. Flash at police too often and they come after you.
+- **Flash to Pass:** flash your headlights (**B** or D-pad down) and cars ahead in your lane move right. A short chime confirms the flash. Where there is no lane to the right, they pull half off the road at half speed until you are past.
+- **Annoyed police:** flash at an officer three times and they switch their siren on and come to you. Stop and wait for a $250 ticket, or drive on and you are wanted.
 - **Smarter drivers:** they yield to sirens, signal lane changes, react to crashes, slow down in bad weather and at night, and have calm, normal or aggressive personalities.
 - **Traffic controls:** adjust traffic density, parked cars and traffic speed.
 

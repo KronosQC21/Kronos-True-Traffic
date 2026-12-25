@@ -7,7 +7,10 @@ struct Settings {
     bool enabled = false;
     bool flash = true, sirens = true, signals = true, personalities = true, caution = true, crashes = true;
     int flashCars = 2, reach = 200;    // flash to pass: cars per flash, metres
-    bool cops = true;                  // an officer flashed at too often comes after you
+    bool flashSound = true;
+    bool shoulder = true;              // with no lane to move to, pull half off the road
+    int fine = 250;                    // the ticket an officer writes, dollars
+    bool cops = true;                  // an officer flashed at too often comes to ticket you
     int copFlashes = 3;
     int calm = 30, aggressive = 20;    // percent of drivers
     int density = 100, parked = 100;   // percent
@@ -26,6 +29,8 @@ constexpr int kMaxManaged = 24;
 void Update(const Settings& settings, double now);
 // The player flashes the headlights.
 void Flash(const Settings& settings, double now);
+// Something to tell the player, once, or nullptr.
+const char* TakeNotice();
 // Undoes what was done to the game and forgets everything.
 void Stop();
 Counts Status();

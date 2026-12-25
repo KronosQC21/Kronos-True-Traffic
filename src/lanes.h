@@ -28,6 +28,12 @@ Result ChangeLane(const Entity& car, const Vector3& position, int side, float le
 int GameChange(const Entity& car, const Vector3& position);
 // Cancels a change the game started toward `side`, so a car that made room does not come straight back.
 void StayOut(const Entity& car, const Vector3& position, int side);
+// Where the road has no lane to the right, takes the car half a lane that way, so half off the road, easing out from
+// `lead` metres ahead over `length`. Call again while it stays out there: road it has reached since is added.
+// False when there is no such road ahead or its route can't be read.
+bool PullOver(const Entity& car, const Vector3& position, float lead, float length);
+// Eases a car that pulled over back into its lane over `length` metres.
+void PullBack(const Entity& car, const Vector3& position, float length);
 
 // Scales the speeds of the car's route until it is set back to 1.
 void SetSpeed(const Entity& car, float factor);

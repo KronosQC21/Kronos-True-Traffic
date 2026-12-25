@@ -16,7 +16,7 @@ set "SDK=sdk\vicehook"
 set "FLAGS=/nologo /std:c++17 /O2 /EHsc /MT /utf-8 /W3 /D_CRT_SECURE_NO_WARNINGS /Iinclude /I%SDK%\inc /Isrc"
 
 lib /nologo /machine:x64 /def:%SDK%\ViceHook.def /out:build\ViceHook.lib >nul || goto fail
-cl %FLAGS% /LD /Fobuild\ src\addon.cpp src\traffic.cpp src\lanes.cpp /Fe:build\KronosTrueTraffic.asi /link /NOLOGO build\ViceHook.lib || goto fail
+cl %FLAGS% /LD /Fobuild\ src\addon.cpp src\traffic.cpp src\lanes.cpp src\sound.cpp /Fe:build\KronosTrueTraffic.asi /link /NOLOGO build\ViceHook.lib || goto fail
 echo Built build\KronosTrueTraffic.asi
 
 if /i not "%~1"=="test" exit /b 0

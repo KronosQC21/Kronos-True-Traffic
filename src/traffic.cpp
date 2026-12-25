@@ -12,6 +12,7 @@
 #include "lanes.h"
 #include "logic.h"
 #include "natives.h"
+#include "sound.h"
 
 namespace traffic {
 namespace {
@@ -24,6 +25,9 @@ constexpr int kGameChecksPerScan = 6; // looking for the game's own lane changes
 constexpr double kCrashLasts = 30.0;
 constexpr Hash kFullBeam = 0xE3A0BAC9, kLowBeam = 0xC6A2C4F2;
 constexpr int kHazards = 2;
+constexpr Hash kNormalDriving = 786603, kAvoidTraffic = 786468; // driving styles
+constexpr double kTimeToStop = 10.0; // seconds of driving on before an officer calls it fleeing
+constexpr float kEscaped = 120.0f;   // metres
 
 enum class Phase { Idle, Waiting, Signalling, Changing, Holding };
 enum class Reason { Flash, Crash, Siren };
@@ -50,6 +54,7 @@ struct Driver {
 
     double hazardUntil = 0, crashedUntil = 0, slowUntil = 0, boostUntil = 0;
     int flashSeen = 0;
+    bool shoulder = false; // pulling half off the road, there being no lane to move to
     int lamps = 0; // the indicators we set: 0 none, -1 left, 1 right, 2 both
     float factor = 1.0f;
     uint32_t scan = 0;
@@ -59,6 +64,8 @@ struct Site { Entity car; logic::Vec2 position; double until; };
 struct Blink { Entity car; double start; bool full, low; };
 struct Annoyance { int flashes = 0; double last = 0; }; // one officer's patience
 struct Chaser { Entity car; double since; };
+// The officer pulling you over: how long you have driven on, and how long you have now been waiting.
+struct Ticket { bool active = false; Entity car, officer; double checkedAt = 0, moved = 0, waited = 0; };
 
 using Key = std::pair<uint64_t, uint64_t>;
 Key KeyOf(const Entity& e) { return {e.a, e.b}; }
@@ -70,6 +77,9 @@ std::vector<Site> g_sites;
 std::vector<Blink> g_blinks;
 std::map<Key, Annoyance> g_annoyed;
 std::vector<Chaser> g_chasers; // officers whose siren we switched on
+Ticket g_ticket;
+char g_ticketText[96];
+const char* g_notice = nullptr;
 double g_flashedAt = -10;
 Driver g_player;               // only the speed samples are used
 Seen g_playerCar{};
@@ -185,10 +195,96 @@ bool Officer(const Entity& car, const Entity& ped)
            !ENTITY::IS_ENTITY_A_MISSION_ENTITY(ped) && !ENTITY::IS_ENTITY_A_MISSION_ENTITY(car);
 }
 
-// Flash at the same officer often enough and he comes after you: one star, and the game's police take it from there.
+// The officer keeps to this task instead of going back to his patrol.
+void Hold(const Entity& officer, bool hold)
+{
+    PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(officer, hold);
+    PED::SET_PED_KEEP_TASK(officer, hold);
+}
+
+// Siren on, and he comes to you. Stop for him and it is a ticket; drive on and it is a wanted level.
+void PullPlayerOver(const Entity& car, const Entity& officer, const Entity& mine, double now)
+{
+    g_ticket = {true, car, officer, now, 0.0, 0.0};
+    SetSiren(car, true);
+    Hold(officer, true);
+    TASK::TASK_VEHICLE_FOLLOW(officer, car, mine, 30.0f, kAvoidTraffic, 8, FALSE);
+    g_notice = "Police: stop and wait for your ticket, or be wanted";
+}
+
+// The officer goes back to driving around.
+void EndTicket()
+{
+    if (!g_ticket.active)
+        return;
+    g_ticket.active = false;
+    g_annoyed.clear();
+    if (!Exists(g_ticket.car))
+        return;
+    SetSiren(g_ticket.car, false);
+    if (!Officer(g_ticket.car, g_ticket.officer))
+        return;
+    Hold(g_ticket.officer, false);
+    TASK::CLEAR_PED_TASKS(g_ticket.officer, TRUE, FALSE);
+    TASK::TASK_VEHICLE_DRIVE_WANDER(g_ticket.officer, g_ticket.car, 15.0f, kNormalDriving, FALSE);
+}
+
+void Fine(int amount)
+{
+    const int64_t pay = (std::min)(static_cast<int64_t>(amount), moneyGet(VH_MONEY_WALLET));
+    if (pay > 0 && moneyAdd(VH_MONEY_WALLET, -pay))
+        std::snprintf(g_ticketText, sizeof g_ticketText, "Ticket for annoying an officer: $%d paid", static_cast<int>(pay));
+    else
+        std::snprintf(g_ticketText, sizeof g_ticketText, "Ticket for annoying an officer: let off with a warning");
+    g_notice = g_ticketText;
+}
+
+void Pursue(const Settings& set, double now)
+{
+    Ticket& t = g_ticket;
+    if (!t.active)
+        return;
+    const double passed = now - t.checkedAt;
+    t.checkedAt = now;
+    const Entity me = PLAYER::PLAYER_PED_ID();
+    if (!Exists(me) || !Exists(t.car) || !Officer(t.car, t.officer)) {
+        EndTicket();
+        return;
+    }
+    if (PLAYER::GET_PLAYER_WANTED_LEVEL(me) > 0) { // the game's police have it from here
+        t.active = false;
+        g_chasers.push_back({t.car, now});
+        return;
+    }
+    const Entity mine = PED::GET_VEHICLE_PED_IS_USING(me, FALSE);
+    const Entity body = Exists(mine) ? mine : me;
+    const float away = Distance(ENTITY::GET_ENTITY_COORDS(body, TRUE), ENTITY::GET_ENTITY_COORDS(t.car, TRUE));
+    const bool stopped = ENTITY::GET_ENTITY_SPEED(body) < 1.0f;
+    if (stopped) {
+        t.waited += passed;
+    } else {
+        t.moved += passed;
+        t.waited = 0;
+    }
+
+    if (t.moved > kTimeToStop || away > kEscaped) {
+        t.active = false;
+        Hold(t.officer, false);
+        PLAYER::VI_RAISE_PLAYER_WANTED_LEVEL(me, 1);
+        g_chasers.push_back({t.car, now});
+        g_notice = "You did not stop: the police are after you";
+    } else if (stopped && t.waited >= 2.0 && away < 15.0f) {
+        Fine(set.fine);
+        EndTicket();
+    } else if (t.waited > 30.0) { // he can't get to you
+        EndTicket();
+    }
+}
+
+// Flash at the same officer often enough and he pulls you over.
 void Provoke(const Settings& set, const Entity& me, const Entity& mine, double now)
 {
-    if (PLAYER::GET_PLAYER_WANTED_LEVEL(me) > 0)
+    if (PLAYER::GET_PLAYER_WANTED_LEVEL(me) > 0 || g_ticket.active)
         return;
     const auto own = std::find_if(g_seen.begin(), g_seen.end(), [&](const Seen& s) { return s.car == mine; });
     if (own == g_seen.end())
@@ -213,9 +309,7 @@ void Provoke(const Settings& set, const Entity& me, const Entity& mine, double n
         a.last = now;
         if (++a.flashes >= set.copFlashes) {
             a.flashes = 0;
-            PLAYER::VI_RAISE_PLAYER_WANTED_LEVEL(me, 1);
-            SetSiren(car, true);
-            g_chasers.push_back({car, now});
+            PullPlayerOver(car, driver, mine, now);
         }
         return; // only the nearest officer takes it personally
     }
@@ -270,6 +364,7 @@ void LetGo(Driver& d)
 {
     Forget(d);
     d.managed = false;
+    d.shoulder = false;
     d.phase = Phase::Idle;
     d.factor = 1.0f;
     d.gameSide = 0;
@@ -381,13 +476,21 @@ void GiveUp(Driver& d, double now)
         d.slowUntil = now + 3.0; // no lane to go to: let the emergency by
         d.sirenRetryAt = now + 5.0;
     }
+    d.shoulder = false;
     d.phase = Phase::Idle;
     d.cooldownUntil = now + 5.0;
 }
 
-// No lane on the side tried. Flash to pass only ever goes right (the left lane is the fast one); others try left too.
-void NoLane(Driver& d, double now)
+// No lane on the side tried. Flash to pass only ever goes right (the left lane is the fast one), off the road if it has
+// to; others try left too.
+void NoLane(const Settings& set, Driver& d, double now)
 {
+    if (d.reason == Reason::Flash && set.shoulder && !d.shoulder) {
+        d.shoulder = true;
+        d.phase = Phase::Waiting;
+        d.phaseAt = now;
+        return;
+    }
     if (d.reason == Reason::Flash || d.triedOtherSide) {
         GiveUp(d, now);
         return;
@@ -398,13 +501,14 @@ void NoLane(Driver& d, double now)
     d.phaseAt = now;
 }
 
-void Ask(Driver& d, Reason reason, double now)
+// False when the driver cannot take it on now.
+bool Ask(Driver& d, Reason reason, double now)
 {
-    const bool free = d.phase == Phase::Idle || (d.phase == Phase::Holding && reason == Reason::Siren);
+    const bool free = d.phase == Phase::Idle || (d.phase == Phase::Holding && reason == Reason::Siren && !d.shoulder);
     // A siren does not wait out the pause after another change, only after finding no lane for a siren.
     const double pausedUntil = reason == Reason::Siren ? d.sirenRetryAt : d.cooldownUntil;
     if (!free || !lanes::Ready() || d.crashedUntil > now || d.at.speed < 2.0f || now < pausedUntil)
-        return;
+        return false;
     const float reaction = reason == Reason::Siren ? 0.3f : logic::StyleOf(d.kind).reaction;
     d.phase = Phase::Waiting;
     d.reason = reason;
@@ -412,6 +516,7 @@ void Ask(Driver& d, Reason reason, double now)
     d.triedOtherSide = false;
     d.phaseAt = now + reaction;
     d.giveUpAt = now + reaction + 6.0;
+    return true;
 }
 
 bool GapClear(const Driver& d)
@@ -430,11 +535,26 @@ bool GapClear(const Driver& d)
     return true;
 }
 
+// Nothing parked or driving where a car pulling off the road would go.
+bool ShoulderClear(const Driver& d, float length)
+{
+    for (const Seen& o : g_seen) {
+        if (o.car == d.at.car)
+            continue;
+        float ahead, right;
+        logic::Relative(Flat(d.at.position), d.at.forward, Flat(o.position), ahead, right);
+        if (right > 1.5f && right < 5.5f && ahead > -8.0f && ahead < length)
+            return false;
+    }
+    return true;
+}
+
 void Step(const Settings& set, Driver& d, double now)
 {
     const float v = d.at.speed;
     const float lead = (std::min)(2.0f + v * 0.2f, 59.0f);
     const float length = (std::min)((std::max)(v * 2.4f, 22.0f), 240.0f);
+    const auto clear = [&] { return d.shoulder ? ShoulderClear(d, lead + length) : GapClear(d); };
     switch (d.phase) {
     case Phase::Idle:
         break;
@@ -443,23 +563,33 @@ void Step(const Settings& set, Driver& d, double now)
             break;
         if (now > d.giveUpAt) {
             GiveUp(d, now);
-        } else if (!lanes::HasLane(d.at.car, d.at.position, d.side, lead + length + 8.0f)) {
-            NoLane(d, now); // before the indicator: nobody signals toward a lane that is not there
-        } else if (GapClear(d)) {
+        } else if (!d.shoulder && !lanes::HasLane(d.at.car, d.at.position, d.side, lead + length + 8.0f)) {
+            NoLane(set, d, now); // before the indicator: nobody signals toward a lane that is not there
+        } else if (clear()) {
             d.phase = Phase::Signalling;
             d.phaseAt = now + (set.signals ? logic::StyleOf(d.kind).signalTime : 0.0f);
-        } else if (d.reason == Reason::Flash) {
+        } else if (d.reason == Reason::Flash && !d.shoulder) {
             d.boostUntil = now + 0.5; // speed up to get in ahead of the car there
         }
         break;
     case Phase::Signalling: {
-        if (!GapClear(d)) {
+        if (!clear()) {
             d.phase = Phase::Waiting;
             d.phaseAt = now;
             break;
         }
         if (now < d.phaseAt)
             break;
+        if (d.shoulder) {
+            if (!lanes::PullOver(d.at.car, d.at.position, lead, length)) {
+                GiveUp(d, now);
+                break;
+            }
+            d.phase = Phase::Holding;
+            d.phaseAt = now + 10.0;
+            d.boostUntil = 0;
+            break;
+        }
         const lanes::Result result = lanes::ChangeLane(d.at.car, d.at.position, d.side, lead, length);
         if (result == lanes::Result::Started || result == lanes::Result::Keeping) {
             d.phase = Phase::Changing;
@@ -467,7 +597,7 @@ void Step(const Settings& set, Driver& d, double now)
         } else if (result == lanes::Result::Busy && now <= d.giveUpAt) {
             d.phaseAt = now + 0.3;
         } else if (result == lanes::Result::NoLane) {
-            NoLane(d, now);
+            NoLane(set, d, now);
         } else {
             GiveUp(d, now);
         }
@@ -480,6 +610,20 @@ void Step(const Settings& set, Driver& d, double now)
         }
         break;
     case Phase::Holding:
+        if (d.shoulder) { // until you are past, or it has waited long enough
+            float ahead = 0, right;
+            if (g_driving)
+                logic::Relative(Flat(d.at.position), d.at.forward, Flat(g_playerCar.position), ahead, right);
+            if (ahead > 8.0f || now >= d.phaseAt) {
+                lanes::PullBack(d.at.car, d.at.position, length);
+                d.shoulder = false;
+                d.phase = Phase::Idle;
+                d.cooldownUntil = now + 5.0;
+            } else {
+                lanes::PullOver(d.at.car, d.at.position, lead, length);
+            }
+            break;
+        }
         lanes::StayOut(d.at.car, d.at.position, -d.side);
         if (now >= d.phaseAt) {
             d.phase = Phase::Idle;
@@ -517,15 +661,17 @@ void AnswerFlash(const Settings& set, double now)
         if (g_flashAnswered >= set.flashCars)
             break;
         Driver& d = *entry.second;
-        d.flashSeen = g_flash;
-        g_flashAnswered++;
         const bool stubborn = set.personalities && d.kind == Personality::Aggressive && logic::Roll(d.at.car.a, d.at.car.b, 2) < 40;
         if (stubborn) { // flashes back and floors it
             StartBlink(d.at.car, now);
             d.boostUntil = now + 6.0;
         } else {
-            Ask(d, Reason::Flash, now);
+            const bool moving = d.phase == Phase::Waiting || d.phase == Phase::Signalling || d.phase == Phase::Changing;
+            if (!moving && !Ask(d, Reason::Flash, now))
+                continue; // cannot answer yet: the slot goes to the next car, and this one is tried again
         }
+        d.flashSeen = g_flash;
+        g_flashAnswered++;
     }
 }
 
@@ -596,7 +742,7 @@ void Decide(const Settings& set, double now)
             d.gameSide = lanes::GameChange(d.at.car, d.at.position);
         }
         int lamps = d.gameSide;
-        if (set.signals && (d.phase == Phase::Signalling || d.phase == Phase::Changing))
+        if (set.signals && (d.phase == Phase::Signalling || d.phase == Phase::Changing || d.shoulder))
             lamps = d.side;
         if (d.hazardUntil > now)
             lamps = kHazards;
@@ -604,7 +750,7 @@ void Decide(const Settings& set, double now)
 
         const logic::Style style = logic::StyleOf(set.personalities ? d.kind : Personality::Normal);
         float factor = static_cast<float>(set.speed) / 100.0f * style.speed * (set.caution ? g_caution : 1.0f);
-        if (d.slowUntil > now)
+        if (d.slowUntil > now || (d.shoulder && d.phase == Phase::Holding))
             factor *= 0.5f;
         if (d.boostUntil > now)
             factor *= 1.2f;
@@ -677,6 +823,7 @@ void Update(const Settings& set, double now)
         const double listed = g_meter.list;
         Scan(set, now);
         g_meter.cars += Since(frame) - (g_meter.list - listed);
+        Pursue(set, now);
         const Clock::time_point deciding = Clock::now();
         Decide(set, now);
         g_meter.decide += Since(deciding);
@@ -697,6 +844,8 @@ void Flash(const Settings& set, double now)
         return;
     g_flashedAt = now;
     StartBlink(car, now);
+    if (set.flashSound)
+        sound::Flash();
     if (set.cops)
         Provoke(set, me, car, now);
     g_flash++;
@@ -710,11 +859,14 @@ void Stop()
         if (entry.second.lamps && Exists(entry.second.at.car))
             Indicate(entry.second, 0);
     lanes::ReleaseAll();
+    sound::Stop();
     for (const Blink& b : g_blinks)
         EndBlink(b);
     g_blinks.clear();
+    EndTicket();
     CallOff();
     g_annoyed.clear();
+    g_notice = nullptr;
     g_flashedAt = -10;
     g_drivers.clear();
     g_seen.clear();
@@ -726,6 +878,13 @@ void Stop()
     g_flashUntil = 0;
     g_meter = Meter{};
     g_cost = {0, 0};
+}
+
+const char* TakeNotice()
+{
+    const char* notice = g_notice;
+    g_notice = nullptr;
+    return notice;
 }
 
 Cost Spent() { return g_cost; }

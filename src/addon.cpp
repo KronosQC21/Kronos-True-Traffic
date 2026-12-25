@@ -52,6 +52,8 @@ void OnTick(void*, double dt)
         !(g_api->get_state(g_api->context) & KEROSENE_STATE_MENU_OPEN))
         traffic::Flash(g_set, g_now);
     traffic::Update(g_set, g_now);
+    if (const char* notice = traffic::TakeNotice())
+        g_api->notify(g_api->context, notice);
 }
 
 void OnEffectsOff(void*, const KeroEventV1*)
@@ -101,13 +103,16 @@ void BuildMenu()
 
     g_api->add_header(c, page, "Flash to Pass");
     Switch(page, "Flash to Pass", "Flash your headlights (D-pad down or the hotkey): cars ahead in your lane move right.", g_set.flash);
+    Switch(page, "Flash Sound", "A short chime tells you the headlights flashed.", g_set.flashSound);
     if (g_flashKey)
         g_api->add_hotkey_row(c, page, g_flashKey);
     g_api->add_action(c, page, "Flash Now", "Flashes your headlights, as the hotkey does.", OnFlashAction, nullptr);
     Number(page, "Cars per Flash", "How many cars ahead answer one flash.", g_set.flashCars, 1, 6, 1, "%d");
     Number(page, "Flash Reach", "The farthest car that notices you at high speed.", g_set.reach, 60, 260, 20, "%d m");
-    Switch(page, "Cops Take Offence", "Flash at a police car too often and the officer comes after you.", g_set.cops);
-    Number(page, "Flashes Before a Chase", "Flashes at the same officer, less than 15 s apart.", g_set.copFlashes, 2, 10, 1, "%d");
+Switch(page, "Pull Onto the Shoulder", "With no lane to the right, cars pull half off the road and slow down.", g_set.shoulder);
+Switch(page, "Cops Take Offence", "Flash at a police car too often and the officer comes to ticket you. Drive off and you are wanted.", g_set.cops);
+Number(page, "Flashes Before a Ticket", "Flashes at the same officer, less than 15 s apart.", g_set.copFlashes, 1, 10, 1, "%d");
+Number(page, "Ticket Fine", "Taken from your cash when you stop for the officer.", g_set.fine, 0, 5000, 50, "$%d");
 
     g_api->add_header(c, page, "Drivers");
     Switch(page, "Yield to Sirens", "Drivers clear the lane of police, ambulances and fire trucks with sirens on.", g_set.sirens);

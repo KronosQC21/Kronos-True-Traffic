@@ -236,6 +236,7 @@ struct Tracked {
     float factor = 1.0f;
     logic::SpeedMemory speeds;
     Ramp ramp;
+    bool shoulder = false; // the ramp holds it off the road
 };
 
 std::map<std::pair<uint64_t, uint64_t>, Tracked> g_tracked;
@@ -338,6 +339,52 @@ Result Change(const Entity& entity, const Vector3& position, int side, float lea
     return Result::Started;
 }
 
+// A part of 1 is half a lane to the right. Nodes already in the ramp keep theirs.
+bool Shoulder(const Entity& entity, const Vector3& position, float lead, float length, Ramp& r)
+{
+    Plan p{};
+    if (!ReadPlan(entity, position, p))
+        return false;
+    const bool starting = r.n == 0;
+    Ramp next;
+    bool out = false;
+    for (int i = 0; i < p.car.n; i++) {
+        const uint32_t node = Get<uint32_t>(p.list + i * 8ull);
+        int j = 0;
+        while (j < r.n && r.node[j] != node)
+            j++;
+        float part = 0;
+        if (j < r.n)
+            part = r.part[j];
+        else if (LaneCount(p.list, i) > 0 && !NextTo(p.list, i, 1))
+            part = starting ? Ease((p.s[i] - p.here - lead) / length) : 1.0f;
+        next.node[next.n] = node;
+        next.part[next.n++] = part;
+        out = out || part > 0;
+    }
+    if (!out)
+        return false;
+    r = next;
+    if (ApplyRamp(p.car, r))
+        Game<void (*)(uintptr_t, uintptr_t)>(kRebuild)(p.car.route, p.car.vehicle);
+    return true;
+}
+
+void Return(const Entity& entity, const Vector3& position, float length, Ramp& r)
+{
+    Plan p{};
+    const bool read = ReadPlan(entity, position, p);
+    for (int j = 0; j < r.n; j++) {
+        float left = 0;
+        for (int i = 0; read && i < p.car.n; i++)
+            if (Get<uint32_t>(p.list + i * 8ull) == r.node[j])
+                left = 1.0f - Ease((p.s[i] - p.here) / length);
+        r.part[j] *= left;
+    }
+    if (read && ApplyRamp(p.car, r))
+        Game<void (*)(uintptr_t, uintptr_t)>(kRebuild)(p.car.route, p.car.vehicle);
+}
+
 int Sidestep(const Entity& car, const Vector3& position, int drop)
 {
     Plan p{};
@@ -400,9 +447,48 @@ Result ChangeLane(const Entity& car, const Vector3& position, int side, float le
         Fault();
         return Result::Failed;
     }
-    if (result == Result::Started)
-        Track(car).ramp = ramp;
+    if (result == Result::Started) {
+        Tracked& t = Track(car);
+        t.ramp = ramp;
+        t.shoulder = false;
+    }
     return result;
+}
+
+bool PullOver(const Entity& car, const Vector3& position, float lead, float length)
+{
+    if (!g_ready)
+        return false;
+    const auto found = g_tracked.find({car.a, car.b});
+    Ramp ramp;
+    if (found != g_tracked.end() && found->second.shoulder)
+        ramp = found->second.ramp;
+    bool out;
+    __try {
+        out = Shoulder(car, position, lead, length, ramp);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Fault();
+        return false;
+    }
+    if (out) {
+        Tracked& t = Track(car);
+        t.ramp = ramp;
+        t.shoulder = true;
+    }
+    return out;
+}
+
+void PullBack(const Entity& car, const Vector3& position, float length)
+{
+    const auto found = g_tracked.find({car.a, car.b});
+    if (!g_ready || found == g_tracked.end() || !found->second.shoulder)
+        return;
+    found->second.shoulder = false;
+    __try {
+        Return(car, position, length, found->second.ramp);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Fault();
+    }
 }
 
 int GameChange(const Entity& car, const Vector3& position)
@@ -459,7 +545,11 @@ void Release(const Entity& car)
     if (found == g_tracked.end())
         return;
     found->second.factor = 1.0f;
-    found->second.ramp.n = 0;
+    if (found->second.shoulder) // written back as zeros, or it would stay off the road
+        for (float& part : found->second.ramp.part)
+            part = 0;
+    else
+        found->second.ramp.n = 0;
     if (g_ready)
         Guarded(found->second);
     g_tracked.erase(found);
